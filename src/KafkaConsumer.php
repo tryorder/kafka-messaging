@@ -6,6 +6,7 @@ namespace Order\KafkaMessaging;
 
 use Order\KafkaMessaging\Contracts\ConsumerDriverInterface;
 use Order\KafkaMessaging\Contracts\IdempotencyStoreInterface;
+use Order\KafkaMessaging\Contracts\PausableConsumerDriverInterface;
 use Order\KafkaMessaging\Contracts\ProducerDriverInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -171,15 +172,30 @@ final class KafkaConsumer
     /** @var callable(int): void */
     private $sleeper = null;
 
+    /** @var callable(): int */
+    private $clock = null;
+
     /**
-     * Retry-daemon mode: before processing a message carrying
-     * x-retry-not-before in the future, park until it becomes eligible.
-     * Blocking the (dedicated) retry partition is the intended pattern.
+     * Retry-daemon mode: a message carrying x-retry-not-before in the future
+     * is not processed before that time.
+     *
+     * With a PausableConsumerDriverInterface driver (RdKafkaConsumerDriver)
+     * the message is held in memory and only its partition is paused; polling
+     * goes on, so the other partitions keep flowing and the consumer stays in
+     * its group. Sleeping instead blocked every partition, and a delay longer
+     * than max.poll.interval.ms (the 600 s round) got the consumer evicted
+     * ("Unknown member" on the next commit) and the pod restarted.
+     *
+     * Other drivers keep the old behaviour: sleep until eligible ($sleeper).
+     *
+     * @param (callable(int): void)|null $sleeper
+     * @param (callable(): int)|null $clock unix seconds, injectable for tests
      */
-    public function honorRetryDelays(?callable $sleeper = null): self
+    public function honorRetryDelays(?callable $sleeper = null, ?callable $clock = null): self
     {
         $this->honorRetryDelays = true;
         $this->sleeper = $sleeper;
+        $this->clock = $clock;
 
         return $this;
     }
@@ -230,20 +246,54 @@ final class KafkaConsumer
 
         $this->driver->subscribe($this->group, $this->topics);
 
+        $pausable = $this->honorRetryDelays && $this->driver instanceof PausableConsumerDriverInterface;
+
+        // Messages held back by their x-retry-not-before, per paused
+        // partition, in the order they were polled.
+        /** @var array<string, list<ConsumedMessage>> $parked */
+        $parked = [];
+
         $counts = [];
         $processed = 0;
 
         while (!$this->shouldStop && ($maxMessages === null || $processed < $maxMessages)) {
+            if ($parked !== []) {
+                $result = $this->releaseParked($parked, $processor, $counts, $processed, $maxMessages);
+                if ($result === false) {
+                    break;
+                }
+                if ($maxMessages !== null && $processed >= $maxMessages) {
+                    break;
+                }
+            }
+
             $message = $this->driver->poll($pollTimeoutMs);
             if ($message === null) {
-                if ($exitOnIdle) {
+                // A parked message is still owed: keep polling (the poll
+                // timeout is the wait) even in exit-on-idle mode.
+                if ($exitOnIdle && $parked === []) {
                     break;
                 }
                 continue;
             }
 
-            if ($this->honorRetryDelays) {
-                $remaining = (int) ($message->headers[MessageProcessor::HEADER_RETRY_NOT_BEFORE] ?? 0) - time();
+            if ($pausable) {
+                $key = $this->partitionKey($message);
+                if (isset($parked[$key]) || $this->notBefore($message) > $this->now()) {
+                    // Hold it and stop fetching its partition; the rest of
+                    // the assignment keeps flowing. Anything polled from a
+                    // partition that is already parked queues behind it, so
+                    // the partition's order is kept.
+                    if (!isset($parked[$key])) {
+                        /** @var PausableConsumerDriverInterface $driver */
+                        $driver = $this->driver;
+                        $driver->pause($message->topic, $message->partition);
+                    }
+                    $parked[$key][] = $message;
+                    continue;
+                }
+            } elseif ($this->honorRetryDelays) {
+                $remaining = $this->notBefore($message) - $this->now();
                 if ($remaining > 0) {
                     ($this->sleeper ?? static fn (int $s) => sleep($s))($remaining);
                 }
@@ -255,29 +305,114 @@ final class KafkaConsumer
                 }
             }
 
-            $this->fire($this->beforeCallbacks, [$message]);
-            $this->observe(fn () => $this->metrics?->beforeProcess($this->group, $message));
-
-            $startedAt = microtime(true);
-            $outcome = $processor->process($message);
-            $durationMs = (microtime(true) - $startedAt) * 1000;
-
-            $this->observe(fn () => $this->metrics?->afterProcess($this->group, $message, $outcome, $durationMs));
-            $this->fire($this->afterCallbacks, [$message, $outcome]);
-
-            $counts[$outcome->value] = ($counts[$outcome->value] ?? 0) + 1;
-            $processed++;
-
-            if (!$outcome->isCommittable()) {
-                // Do not advance past a message that exists nowhere else —
-                // stop the loop and let redelivery re-drive it.
+            if (!$this->processAndCommit($processor, $message, $counts, $processed)) {
                 break;
             }
-
-            $this->driver->commit($message);
         }
 
         return $counts;
+    }
+
+    /**
+     * Process the parked messages that became eligible, oldest first per
+     * partition, and resume a partition once its queue is empty. Returns
+     * false when the loop must stop (EscalationFailed).
+     *
+     * @param array<string, list<ConsumedMessage>> $parked
+     * @param array<string, int> $counts
+     */
+    private function releaseParked(
+        array &$parked,
+        MessageProcessor $processor,
+        array &$counts,
+        int &$processed,
+        ?int $maxMessages,
+    ): bool {
+        /** @var PausableConsumerDriverInterface $driver */
+        $driver = $this->driver;
+
+        foreach ($parked as $key => $queue) {
+            $head = $queue[0];
+
+            if (!$driver->isAssigned($head->topic, $head->partition)) {
+                // Rebalanced away while parked: the new owner redelivers from
+                // the committed offset, so drop these uncommitted.
+                unset($parked[$key]);
+                continue;
+            }
+
+            while ($queue !== [] && $this->notBefore($queue[0]) <= $this->now()) {
+                if ($this->shouldStop || ($maxMessages !== null && $processed >= $maxMessages)) {
+                    $parked[$key] = $queue;
+
+                    return true;
+                }
+
+                $message = array_shift($queue);
+                if (!$this->processAndCommit($processor, $message, $counts, $processed)) {
+                    $parked[$key] = $queue;
+
+                    return false;
+                }
+            }
+
+            if ($queue === []) {
+                unset($parked[$key]);
+                $driver->resume($head->topic, $head->partition);
+            } else {
+                $parked[$key] = $queue;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<string, int> $counts
+     */
+    private function processAndCommit(
+        MessageProcessor $processor,
+        ConsumedMessage $message,
+        array &$counts,
+        int &$processed,
+    ): bool {
+        $this->fire($this->beforeCallbacks, [$message]);
+        $this->observe(fn () => $this->metrics?->beforeProcess($this->group, $message));
+
+        $startedAt = microtime(true);
+        $outcome = $processor->process($message);
+        $durationMs = (microtime(true) - $startedAt) * 1000;
+
+        $this->observe(fn () => $this->metrics?->afterProcess($this->group, $message, $outcome, $durationMs));
+        $this->fire($this->afterCallbacks, [$message, $outcome]);
+
+        $counts[$outcome->value] = ($counts[$outcome->value] ?? 0) + 1;
+        $processed++;
+
+        if (!$outcome->isCommittable()) {
+            // Do not advance past a message that exists nowhere else —
+            // stop the loop and let redelivery re-drive it.
+            return false;
+        }
+
+        $this->driver?->commit($message);
+
+        return true;
+    }
+
+    private function notBefore(ConsumedMessage $message): int
+    {
+        return (int) ($message->headers[MessageProcessor::HEADER_RETRY_NOT_BEFORE] ?? 0);
+    }
+
+    private function now(): int
+    {
+        return $this->clock !== null ? (int) ($this->clock)() : time();
+    }
+
+    private function partitionKey(ConsumedMessage $message): string
+    {
+        return $message->topic . '#' . $message->partition;
     }
 
     /**
