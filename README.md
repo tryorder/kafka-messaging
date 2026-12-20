@@ -236,7 +236,7 @@ Two properties are worth calling out:
 - **`EscalationFailed` never commits.** If a message could not be parked anywhere, advancing the offset would lose it silently — precisely the failure mode this migration exists to eliminate.
 - **A degraded idempotency store never halts consumption.** Read failures fail open with a warning; a write failure after a successful handler is logged but the success stands, so the handler is never re-invoked by this loop.
 
-Retries escalate through configurable rounds (default `5s`, `1m`, `10m`) recorded in `x-retry-round`, `x-retry-delay-seconds`, and an absolute `x-retry-not-before`. The retry daemon parks a message until it becomes eligible.
+Retries escalate through configurable rounds (default `5s`, `1m`, `10m`) recorded in `x-retry-round`, `x-retry-delay-seconds`, and an absolute `x-retry-not-before`. The retry daemon parks a message until it becomes eligible: with `RdKafkaConsumerDriver` it holds the message and pauses only its partition while polling goes on, so other partitions keep flowing and a delay longer than `max.poll.interval.ms` (the 10m round) no longer evicts the consumer from its group. Drivers that do not implement `PausableConsumerDriverInterface` sleep instead.
 
 ---
 

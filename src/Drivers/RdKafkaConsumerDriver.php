@@ -6,7 +6,7 @@ namespace Order\KafkaMessaging\Drivers;
 
 use Order\KafkaMessaging\BrokerConfig;
 use Order\KafkaMessaging\ConsumedMessage;
-use Order\KafkaMessaging\Contracts\ConsumerDriverInterface;
+use Order\KafkaMessaging\Contracts\PausableConsumerDriverInterface;
 
 /**
  * Real broker consumer over php-rdkafka's high-level KafkaConsumer.
@@ -14,7 +14,7 @@ use Order\KafkaMessaging\Contracts\ConsumerDriverInterface;
  * enable.auto.commit=false is non-negotiable: the commit decision belongs to
  * MessageProcessor's outcome (EscalationFailed must NOT advance the offset).
  */
-final class RdKafkaConsumerDriver implements ConsumerDriverInterface
+final class RdKafkaConsumerDriver implements PausableConsumerDriverInterface
 {
     private ?\RdKafka\KafkaConsumer $consumer = null;
 
@@ -111,5 +111,35 @@ final class RdKafkaConsumerDriver implements ConsumerDriverInterface
             $this->consumer->commit($this->native[$message]);
             unset($this->native[$message]);
         }
+    }
+
+    public function pause(string $topic, int $partition): void
+    {
+        $this->requireConsumer('pause')->pausePartitions([new \RdKafka\TopicPartition($topic, $partition)]);
+    }
+
+    public function resume(string $topic, int $partition): void
+    {
+        $this->requireConsumer('resume')->resumePartitions([new \RdKafka\TopicPartition($topic, $partition)]);
+    }
+
+    public function isAssigned(string $topic, int $partition): bool
+    {
+        foreach ($this->requireConsumer('isAssigned')->getAssignment() as $assigned) {
+            if ($assigned->getTopic() === $topic && $assigned->getPartition() === $partition) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function requireConsumer(string $method): \RdKafka\KafkaConsumer
+    {
+        if ($this->consumer === null) {
+            throw new \LogicException("subscribe() must be called before {$method}().");
+        }
+
+        return $this->consumer;
     }
 }
