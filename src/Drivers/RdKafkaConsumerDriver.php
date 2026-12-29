@@ -7,6 +7,7 @@ namespace Order\KafkaMessaging\Drivers;
 use Order\KafkaMessaging\BrokerConfig;
 use Order\KafkaMessaging\ConsumedMessage;
 use Order\KafkaMessaging\Contracts\PausableConsumerDriverInterface;
+use Order\KafkaMessaging\Exceptions\StaleCommitException;
 
 /**
  * Real broker consumer over php-rdkafka's high-level KafkaConsumer.
@@ -16,6 +17,18 @@ use Order\KafkaMessaging\Contracts\PausableConsumerDriverInterface;
  */
 final class RdKafkaConsumerDriver implements PausableConsumerDriverInterface
 {
+    /**
+     * Broker/client codes that mean "the group rebalanced since this message
+     * was polled" (librdkafka rd_kafka_resp_err_t). Literal values, so the
+     * class loads and is testable without ext-rdkafka.
+     */
+    private const STALE_COMMIT_CODES = [
+        22,   // ILLEGAL_GENERATION: "Specified group generation id is not valid"
+        25,   // UNKNOWN_MEMBER_ID: evicted from the group
+        27,   // REBALANCE_IN_PROGRESS
+        -142, // _ASSIGNMENT_LOST
+    ];
+
     private ?\RdKafka\KafkaConsumer $consumer = null;
 
     /** @var \SplObjectStorage<ConsumedMessage, \RdKafka\Message> */
@@ -55,6 +68,7 @@ final class RdKafkaConsumerDriver implements PausableConsumerDriverInterface
         foreach ($this->extraConf as $k => $v) {
             $conf->set($k, $v);
         }
+        $this->revokeFromPollLoop($conf);
 
         $this->consumer = new \RdKafka\KafkaConsumer($conf);
         $this->consumer->subscribe($topics);
@@ -107,10 +121,52 @@ final class RdKafkaConsumerDriver implements PausableConsumerDriverInterface
             throw new \LogicException('subscribe() must be called before commit().');
         }
 
-        if (isset($this->native[$message])) {
-            $this->consumer->commit($this->native[$message]);
-            unset($this->native[$message]);
+        if (!isset($this->native[$message])) {
+            return;
         }
+
+        $native = $this->native[$message];
+        unset($this->native[$message]);
+
+        try {
+            $this->consumer->commit($native);
+        } catch (\RdKafka\Exception $e) {
+            if (self::isStaleCommit($e->getCode())) {
+                throw new StaleCommitException($e->getMessage(), $e->getCode(), $e);
+            }
+
+            throw $e;
+        }
+    }
+
+    public static function isStaleCommit(int $code): bool
+    {
+        return in_array($code, self::STALE_COMMIT_CODES, true);
+    }
+
+    /**
+     * Without a rebalance callback librdkafka gives partitions up from its
+     * background thread the moment a rebalance starts, even while a handler
+     * is still working on a message; the commit that follows then carries an
+     * old generation and is refused. With a callback, the revocation waits
+     * until the next consume() call, i.e. until the in-flight message has
+     * been committed.
+     *
+     * Assignment is eager (range/roundrobin, the librdkafka default). For a
+     * cooperative strategy set through extra conf, librdkafka keeps its own
+     * handling, because assign() is not valid there.
+     */
+    private function revokeFromPollLoop(\RdKafka\Conf $conf): void
+    {
+        if (str_contains($conf->dump()['partition.assignment.strategy'] ?? '', 'cooperative')) {
+            return;
+        }
+
+        $conf->setRebalanceCb(
+            static function (\RdKafka\KafkaConsumer $consumer, int $err, ?array $partitions = null): void {
+                $consumer->assign($err === RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS ? $partitions : null);
+            }
+        );
     }
 
     public function pause(string $topic, int $partition): void

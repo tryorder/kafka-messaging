@@ -8,6 +8,7 @@ use Order\KafkaMessaging\Contracts\ConsumerDriverInterface;
 use Order\KafkaMessaging\Contracts\IdempotencyStoreInterface;
 use Order\KafkaMessaging\Contracts\PausableConsumerDriverInterface;
 use Order\KafkaMessaging\Contracts\ProducerDriverInterface;
+use Order\KafkaMessaging\Exceptions\StaleCommitException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -218,6 +219,8 @@ final class KafkaConsumer
      * Commit policy: every outcome commits EXCEPT EscalationFailed — there the
      * message survives only behind its offset, so the loop stops without
      * committing and Kafka redelivers (idempotency skips the processed prefix).
+     * A commit refused because the group rebalanced (StaleCommitException) is
+     * logged and the loop goes on; the partition's owner gets the message again.
      *
      * @return array<string, int>
      */
@@ -395,7 +398,20 @@ final class KafkaConsumer
             return false;
         }
 
-        $this->driver?->commit($message);
+        try {
+            $this->driver?->commit($message);
+        } catch (StaleCommitException $e) {
+            // The group rebalanced while the message was being handled. Keep
+            // polling: exiting would leave the group, which triggers another
+            // rebalance and takes the next consumer down the same way.
+            $this->logger->warning('Kafka offset not committed — group rebalanced, message will be redelivered', ['data' => [
+                'group' => $this->group,
+                'topic' => $message->topic,
+                'partition' => $message->partition,
+                'offset' => $message->offset,
+                'error' => $e->getMessage(),
+            ]]);
+        }
 
         return true;
     }
